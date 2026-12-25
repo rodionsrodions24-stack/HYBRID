@@ -1,123 +1,93 @@
 package com.hybridz.app.audio
 
-import android.annotation.SuppressLint
-import android.media.*
-import kotlinx.coroutines.*
-import kotlin.math.tanh
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import java.util.concurrent.atomic.AtomicBoolean
 
-data class AudioEffectsState(
-    val voiceGain400: Float = 220f, // 0f..400f (%)
-    val vocalBoost: Float = 0.65f,  // 0f..1f
-    val bassBoost: Float = 0.55f,   // 0f..1f
-    val echoMix: Float = 0.35f      // 0f..1f
+data class AudioEffects(
+    val voiceGain400: Float = 100f,
+    val vocalBoost: Float = 0f,
+    val bassBoost: Float = 0f,
+    val echoMix: Float = 0f
 )
 
 class HybridzAudioEngine {
-    private val sampleRate = 44100
-    private val bufferSize = AudioRecord.getMinBufferSize(
-        sampleRate,
-        AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT
-    ).coerceAtLeast(2048)
+    var effects: AudioEffects = AudioEffects()
 
+    private val isRunning = AtomicBoolean(false)
     private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
-    private var job: Job? = null
+    private var workerThread: Thread? = null
 
-    @Volatile
-    var effects = AudioEffectsState()
-
-    @Volatile
-    var isMicOn = false
-
-    private val delaySamples = (sampleRate * 0.22).toInt()
-    private val echoBuffer = FloatArray(delaySamples)
-    private var echoIndex = 0
-
-    private var lowPassState = 0f
-    private var prevSample = 0f
-
-    @SuppressLint("MissingPermission")
     fun startMonitoring() {
-        if (job?.isActive == true) return
+        if (isRunning.get()) return
 
-        audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            bufferSize
-        )
+        try {
+            val sampleRate = 44100
+            val channelConfig = AudioFormat.CHANNEL_IN_MONO
+            val audioFormat = AudioFormat.ENCODING_PCM_16BIT
+            val minBuffer = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+            if (minBuffer <= 0) return
 
-        audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
+            val recorder = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                channelConfig,
+                audioFormat,
+                minBuffer * 2
             )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(bufferSize)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
 
-        audioRecord?.startRecording()
-        audioTrack?.play()
-        isMicOn = true
-
-        job = CoroutineScope(Dispatchers.IO).launch {
-            val buffer = ShortArray(bufferSize / 2)
-            while (isActive && isMicOn) {
-                val read = audioRecord?.read(buffer, 0, buffer.size) ?: 0
-                if (read > 0) {
-                    processDsp(buffer, read)
-                    audioTrack?.write(buffer, 0, read)
-                }
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder.release()
+                return
             }
-        }
-    }
 
-    private fun processDsp(samples: ShortArray, count: Int) {
-        val fx = effects
-        val gain = fx.voiceGain400 / 100f
-        val bassAlpha = 0.08f
-        val echoFeedback = 0.35f
+            audioRecord = recorder
+            isRunning.set(true)
+            recorder.startRecording()
 
-        for (i in 0 until count) {
-            val x = samples[i] / 32768f
-
-            lowPassState += bassAlpha * (x - lowPassState)
-            val bassComponent = lowPassState * (fx.bassBoost * 1.4f)
-
-            val vocalComponent = (x - prevSample) * (fx.vocalBoost * 0.9f)
-            prevSample = x
-
-            val processed = x + bassComponent + vocalComponent
-
-            val delayed = echoBuffer[echoIndex]
-            val withEcho = processed + delayed * fx.echoMix
-            echoBuffer[echoIndex] = processed + delayed * echoFeedback
-            echoIndex = (echoIndex + 1) % delaySamples
-
-            val boosted = tanh((withEcho * gain).toDouble()).toFloat()
-            samples[i] = (boosted.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+            workerThread = Thread {
+                val buffer = ShortArray(minBuffer)
+                while (isRunning.get()) {
+                    try {
+                        val read = recorder.read(buffer, 0, buffer.size)
+                        if (read <= 0) break
+                        val gain = (effects.voiceGain400 / 100f).coerceIn(0f, 4f)
+                        for (i in 0 until read) {
+                            val amplified = (buffer[i] * gain).toInt()
+                            buffer[i] = amplified.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+        } catch (_: SecurityException) {
+            stop()
+        } catch (_: Exception) {
+            stop()
         }
     }
 
     fun stop() {
-        isMicOn = false
-        job?.cancel()
-        audioRecord?.stop()
-        audioRecord?.release()
-        audioTrack?.stop()
-        audioTrack?.release()
+        isRunning.set(false)
+        try {
+            workerThread?.join(200)
+        } catch (_: Exception) {
+        }
+        workerThread = null
+
+        try {
+            audioRecord?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            audioRecord?.release()
+        } catch (_: Exception) {
+        }
         audioRecord = null
-        audioTrack = null
     }
 }
