@@ -1,19 +1,161 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-    <uses-permission android:name="android.permission.INTERNET" />
+package com.hybridz.app
 
-    <application
-        android:allowBackup="true"
-        android:label="HYBRIDZ"
-        android:theme="@android:style/Theme.Material.NoActionBar">
-        <activity
-            android:name=".MainActivity"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-    </application>
-</manifest>
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.hybridz.app.service.HybridzAudioService
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        fun startFxService(gain: Float, vocal: Float, bass: Float, echo: Float) {
+            val intent = Intent(this, HybridzAudioService::class.java).apply {
+                action = HybridzAudioService.ACTION_START
+                putExtra(HybridzAudioService.EXTRA_GAIN, gain)
+                putExtra(HybridzAudioService.EXTRA_VOCAL, vocal)
+                putExtra(HybridzAudioService.EXTRA_BASS, bass)
+                putExtra(HybridzAudioService.EXTRA_ECHO, echo)
+            }
+            ContextCompat.startForegroundService(this, intent)
+        }
+
+        fun updateFxService(gain: Float, vocal: Float, bass: Float, echo: Float) {
+            val intent = Intent(this, HybridzAudioService::class.java).apply {
+                action = HybridzAudioService.ACTION_UPDATE_FX
+                putExtra(HybridzAudioService.EXTRA_GAIN, gain)
+                putExtra(HybridzAudioService.EXTRA_VOCAL, vocal)
+                putExtra(HybridzAudioService.EXTRA_BASS, bass)
+                putExtra(HybridzAudioService.EXTRA_ECHO, echo)
+            }
+            startService(intent)
+        }
+
+        fun stopFxService() {
+            val intent = Intent(this, HybridzAudioService::class.java).apply {
+                action = HybridzAudioService.ACTION_STOP
+            }
+            startService(intent)
+        }
+
+        setContent {
+            var isMicOn by remember { mutableStateOf(false) }
+            var gain by remember { mutableFloatStateOf(100f) }
+            var vocal by remember { mutableFloatStateOf(20f) }
+            var bass by remember { mutableFloatStateOf(20f) }
+            var echo by remember { mutableFloatStateOf(25f) }
+            var statusText by remember { mutableStateOf("Ready") }
+
+            val permissionLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) { granted ->
+                if (granted) {
+                    startFxService(gain, vocal, bass, echo)
+                    isMicOn = true
+                    statusText = "Service ON (${gain.toInt()}%)"
+                } else {
+                    statusText = "Mic permission denied"
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF0D0F14)),
+                color = Color(0xFF0D0F14)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("HYBRIDZ FX", color = Color.White, style = MaterialTheme.typography.headlineMedium)
+                    Spacer(Modifier.height(6.dp))
+                    Text(statusText, color = Color(0xFFB0B8C8))
+                    Spacer(Modifier.height(20.dp))
+
+                    Text("Gain: ${gain.toInt()}%", color = Color.White)
+                    Slider(
+                        value = gain,
+                        onValueChange = {
+                            gain = it
+                            if (isMicOn) updateFxService(gain, vocal, bass, echo)
+                        },
+                        valueRange = 0f..400f
+                    )
+
+                    Text("Vocal Boost: ${vocal.toInt()}%", color = Color.White)
+                    Slider(
+                        value = vocal,
+                        onValueChange = {
+                            vocal = it
+                            if (isMicOn) updateFxService(gain, vocal, bass, echo)
+                        },
+                        valueRange = 0f..100f
+                    )
+
+                    Text("Bass Boost: ${bass.toInt()}%", color = Color.White)
+                    Slider(
+                        value = bass,
+                        onValueChange = {
+                            bass = it
+                            if (isMicOn) updateFxService(gain, vocal, bass, echo)
+                        },
+                        valueRange = 0f..100f
+                    )
+
+                    Text("Echo: ${echo.toInt()}%", color = Color.White)
+                    Slider(
+                        value = echo,
+                        onValueChange = {
+                            echo = it
+                            if (isMicOn) updateFxService(gain, vocal, bass, echo)
+                        },
+                        valueRange = 0f..100f
+                    )
+
+                    Spacer(Modifier.height(16.dp))
+                    Button(
+                        onClick = {
+                            if (isMicOn) {
+                                stopFxService()
+                                isMicOn = false
+                                statusText = "Service OFF"
+                            } else {
+                                val hasPerm = ContextCompat.checkSelfPermission(
+                                    this@MainActivity,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasPerm) {
+                                    startFxService(gain, vocal, bass, echo)
+                                    isMicOn = true
+                                    statusText = "Service ON (${gain.toInt()}%)"
+                                } else {
+                                    permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (isMicOn) "Stop FX Service" else "Start FX Service")
+                    }
+                }
+            }
+        }
+    }
+}
