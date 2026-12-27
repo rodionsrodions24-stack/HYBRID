@@ -6,6 +6,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.BassBoost
+import android.media.audiofx.Equalizer
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 
@@ -23,6 +24,7 @@ class HybridzAudioEngine {
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var bassFx: BassBoost? = null
+    private var eqFx: Equalizer? = null
     private var workerThread: Thread? = null
 
     fun startMonitoring() {
@@ -42,15 +44,15 @@ class HybridzAudioEngine {
                 return@Thread
             }
 
-            val delaySamples = (sampleRate * 0.18f).toInt().coerceAtLeast(1)
+            val delaySamples = (sampleRate * 0.16f).toInt().coerceAtLeast(1)
             val delayBuffer = FloatArray(delaySamples)
             var delayIndex = 0
             var lowState = 0f
             var prevInput = 0f
             var highState = 0f
 
-            val bassAlpha = (2.0 * PI * 180f / sampleRate).toFloat().coerceIn(0.001f, 0.5f)
-            val vocalAlpha = (2.0 * PI * 1200f / sampleRate).toFloat().coerceIn(0.001f, 0.5f)
+            val bassAlpha = (2.0 * PI * 170f / sampleRate).toFloat().coerceIn(0.001f, 0.5f)
+            val vocalAlpha = (2.0 * PI * 1350f / sampleRate).toFloat().coerceIn(0.001f, 0.5f)
 
             while (isRunning.get()) {
                 val recorder = try {
@@ -92,7 +94,7 @@ class HybridzAudioEngine {
                 ) {
                     recorder?.release()
                     track?.release()
-                    try { Thread.sleep(400) } catch (_: Exception) {}
+                    try { Thread.sleep(350) } catch (_: Exception) {}
                     continue
                 }
 
@@ -105,12 +107,18 @@ class HybridzAudioEngine {
                     null
                 }
 
+                eqFx = try {
+                    Equalizer(0, track.audioSessionId).apply { enabled = true }
+                } catch (_: Exception) {
+                    null
+                }
+
                 try {
                     recorder.startRecording()
                     track.play()
                 } catch (_: Exception) {
                     releaseCurrent()
-                    try { Thread.sleep(400) } catch (_: Exception) {}
+                    try { Thread.sleep(350) } catch (_: Exception) {}
                     continue
                 }
 
@@ -123,19 +131,34 @@ class HybridzAudioEngine {
                     }
 
                     if (read <= 0) {
-                        // Mic busy/locked by another call app -> wait & retry
-                        try { Thread.sleep(300) } catch (_: Exception) {}
+                        try { Thread.sleep(250) } catch (_: Exception) {}
                         break
                     }
 
                     val current = effects
+                    // ഓപ്പോസിറ്റിലെ AGC കട്ട് ചെയ്യാതിരിക്കാൻ soft-capped drive
                     val gain = (current.voiceGain400 / 100f).coerceIn(0f, 4f)
-                    val bassAmt = (current.bassBoost / 100f).coerceIn(0f, 1f) * 1.8f
-                    val vocalAmt = (current.vocalBoost / 100f).coerceIn(0f, 1f) * 1.5f
-                    val echoAmt = (current.echoMix / 100f).coerceIn(0f, 1f) * 0.65f
+                    val bassAmt = (current.bassBoost / 100f).coerceIn(0f, 1f) * 1.9f
+                    val vocalAmt = (current.vocalBoost / 100f).coerceIn(0f, 1f) * 1.6f
+                    val echoAmt = (current.echoMix / 100f).coerceIn(0f, 1f) * 0.55f
 
                     try {
-                        bassFx?.setStrength(((current.bassBoost / 100f) * 1000).toInt().coerceIn(0, 1000).toShort())
+                        bassFx?.setStrength(
+                            ((current.bassBoost / 100f) * 1000).toInt().coerceIn(0, 1000).toShort()
+                        )
+                    } catch (_: Exception) {}
+
+                    try {
+                        eqFx?.let { eq ->
+                            val bands = eq.numberOfBands
+                            if (bands > 0) {
+                                val range = eq.bandLevelRange
+                                val maxBoost = range[1].toInt()
+                                val vocalLevel = ((current.vocalBoost / 100f) * maxBoost)
+                                    .toInt().coerceIn(range[0].toInt(), maxBoost).toShort()
+                                eq.setBandLevel((bands - 1).toShort(), vocalLevel)
+                            }
+                        }
                     } catch (_: Exception) {}
 
                     for (i in 0 until read) {
@@ -148,7 +171,7 @@ class HybridzAudioEngine {
                         val eqSample = sample + (lowState * bassAmt) + (hp * vocalAmt)
                         val delayed = delayBuffer[delayIndex]
                         val wetSample = eqSample + (delayed * echoAmt)
-                        delayBuffer[delayIndex] = (eqSample + delayed * 0.35f).coerceIn(-32768f, 32767f)
+                        delayBuffer[delayIndex] = (eqSample + delayed * 0.30f).coerceIn(-32768f, 32767f)
                         delayIndex = (delayIndex + 1) % delaySamples
 
                         val drive = (wetSample * gain) / 32768f
@@ -174,6 +197,8 @@ class HybridzAudioEngine {
     private fun releaseCurrent() {
         try { bassFx?.release() } catch (_: Exception) {}
         bassFx = null
+        try { eqFx?.release() } catch (_: Exception) {}
+        eqFx = null
         try { audioRecord?.stop() } catch (_: Exception) {}
         try { audioRecord?.release() } catch (_: Exception) {}
         audioRecord = null
