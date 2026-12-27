@@ -6,12 +6,13 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
 
 data class AudioEffects(
     val voiceGain400: Float = 100f,
-    val vocalBoost: Float = 0f,
-    val bassBoost: Float = 0f,
-    val echoMix: Float = 0f
+    val vocalBoost: Float = 0f, // 0f..100f
+    val bassBoost: Float = 0f,  // 0f..100f
+    val echoMix: Float = 0f     // 0f..100f
 )
 
 class HybridzAudioEngine {
@@ -80,17 +81,62 @@ class HybridzAudioEngine {
 
             workerThread = Thread {
                 val buffer = ShortArray(minInBuffer)
+
+                // ~180ms echo delay buffer
+                val delaySamples = (sampleRate * 0.18f).toInt().coerceAtLeast(1)
+                val delayBuffer = FloatArray(delaySamples)
+                var delayIndex = 0
+
+                // Simple one-pole filters for Bass & Vocal presence
+                var lowState = 0f
+                var prevInput = 0f
+                var highState = 0f
+
+                val bassCutoff = 180f
+                val bassAlpha = (2.0 * PI * bassCutoff / sampleRate).toFloat().coerceIn(0.001f, 0.5f)
+
+                val vocalCutoff = 1200f
+                val vocalAlpha = (2.0 * PI * vocalCutoff / sampleRate).toFloat().coerceIn(0.001f, 0.5f)
+
                 while (isRunning.get()) {
                     try {
                         val read = recorder.read(buffer, 0, buffer.size)
                         if (read <= 0) break
-                        val gain = (effects.voiceGain400 / 100f).coerceIn(0f, 4f)
+
+                        val current = effects
+                        val gain = (current.voiceGain400 / 100f).coerceIn(0f, 4f)
+                        val bassAmt = (current.bassBoost / 100f).coerceIn(0f, 1f) * 1.8f
+                        val vocalAmt = (current.vocalBoost / 100f).coerceIn(0f, 1f) * 1.5f
+                        val echoAmt = (current.echoMix / 100f).coerceIn(0f, 1f) * 0.65f
+                        val feedback = 0.35f
+
                         for (i in 0 until read) {
-                            val amplified = (buffer[i] * gain).toInt()
-                            buffer[i] = amplified
-                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                            val sample = buffer[i].toFloat()
+
+                            // Bass (low-pass)
+                            lowState += bassAlpha * (sample - lowState)
+
+                            // Vocal clarity (high-pass tilt)
+                            val hp = sample - prevInput + (1f - vocalAlpha) * highState
+                            prevInput = sample
+                            highState = hp
+
+                            val eqSample = sample + (lowState * bassAmt) + (hp * vocalAmt)
+
+                            // Echo (circular delay)
+                            val delayed = delayBuffer[delayIndex]
+                            val wetSample = eqSample + (delayed * echoAmt)
+                            delayBuffer[delayIndex] = (eqSample + delayed * feedback)
+                                .coerceIn(-32768f, 32767f)
+                            delayIndex = (delayIndex + 1) % delaySamples
+
+                            val out = (wetSample * gain)
+                                .coerceIn(Short.MIN_VALUE.toFloat(), Short.MAX_VALUE.toFloat())
+                                .toInt()
                                 .toShort()
+                            buffer[i] = out
                         }
+
                         track.write(buffer, 0, read)
                     } catch (_: Exception) {
                         break
