@@ -1,7 +1,9 @@
 package com.hybridz.app.audio
 
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaRecorder
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -17,6 +19,7 @@ class HybridzAudioEngine {
 
     private val isRunning = AtomicBoolean(false)
     private var audioRecord: AudioRecord? = null
+    private var audioTrack: AudioTrack? = null
     private var workerThread: Thread? = null
 
     fun startMonitoring() {
@@ -24,30 +27,59 @@ class HybridzAudioEngine {
 
         try {
             val sampleRate = 44100
-            val channelConfig = AudioFormat.CHANNEL_IN_MONO
+            val channelIn = AudioFormat.CHANNEL_IN_MONO
+            val channelOut = AudioFormat.CHANNEL_OUT_MONO
             val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-            val minBuffer = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-            if (minBuffer <= 0) return
+
+            val minInBuffer = AudioRecord.getMinBufferSize(sampleRate, channelIn, audioFormat)
+            val minOutBuffer = AudioTrack.getMinBufferSize(sampleRate, channelOut, audioFormat)
+            if (minInBuffer <= 0 || minOutBuffer <= 0) return
 
             val recorder = AudioRecord(
                 MediaRecorder.AudioSource.MIC,
                 sampleRate,
-                channelConfig,
+                channelIn,
                 audioFormat,
-                minBuffer * 2
+                minInBuffer * 2
             )
-
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 recorder.release()
                 return
             }
 
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(audioFormat)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(channelOut)
+                        .build()
+                )
+                .setBufferSizeInBytes(minOutBuffer * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                track.release()
+                recorder.release()
+                return
+            }
+
             audioRecord = recorder
+            audioTrack = track
             isRunning.set(true)
+
             recorder.startRecording()
+            track.play()
 
             workerThread = Thread {
-                val buffer = ShortArray(minBuffer)
+                val buffer = ShortArray(minInBuffer)
                 while (isRunning.get()) {
                     try {
                         val read = recorder.read(buffer, 0, buffer.size)
@@ -55,8 +87,11 @@ class HybridzAudioEngine {
                         val gain = (effects.voiceGain400 / 100f).coerceIn(0f, 4f)
                         for (i in 0 until read) {
                             val amplified = (buffer[i] * gain).toInt()
-                            buffer[i] = amplified.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                            buffer[i] = amplified
+                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                .toShort()
                         }
+                        track.write(buffer, 0, read)
                     } catch (_: Exception) {
                         break
                     }
@@ -89,5 +124,15 @@ class HybridzAudioEngine {
         } catch (_: Exception) {
         }
         audioRecord = null
+
+        try {
+            audioTrack?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            audioTrack?.release()
+        } catch (_: Exception) {
+        }
+        audioTrack = null
     }
 }
