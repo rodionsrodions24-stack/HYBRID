@@ -5,14 +5,15 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.BassBoost
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 
 data class AudioEffects(
     val voiceGain400: Float = 100f,
-    val vocalBoost: Float = 0f, // 0f..100f
-    val bassBoost: Float = 0f,  // 0f..100f
-    val echoMix: Float = 0f     // 0f..100f
+    val vocalBoost: Float = 0f,
+    val bassBoost: Float = 0f,
+    val echoMix: Float = 0f
 )
 
 class HybridzAudioEngine {
@@ -21,12 +22,14 @@ class HybridzAudioEngine {
     private val isRunning = AtomicBoolean(false)
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
+    private var bassFx: BassBoost? = null
     private var workerThread: Thread? = null
 
     fun startMonitoring() {
         if (isRunning.get()) return
+        isRunning.set(true)
 
-        try {
+        workerThread = Thread {
             val sampleRate = 44100
             val channelIn = AudioFormat.CHANNEL_IN_MONO
             val channelOut = AudioFormat.CHANNEL_OUT_MONO
@@ -34,151 +37,155 @@ class HybridzAudioEngine {
 
             val minInBuffer = AudioRecord.getMinBufferSize(sampleRate, channelIn, audioFormat)
             val minOutBuffer = AudioTrack.getMinBufferSize(sampleRate, channelOut, audioFormat)
-            if (minInBuffer <= 0 || minOutBuffer <= 0) return
-
-            val recorder = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                channelIn,
-                audioFormat,
-                minInBuffer * 2
-            )
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                recorder.release()
-                return
+            if (minInBuffer <= 0 || minOutBuffer <= 0) {
+                isRunning.set(false)
+                return@Thread
             }
 
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            val delaySamples = (sampleRate * 0.18f).toInt().coerceAtLeast(1)
+            val delayBuffer = FloatArray(delaySamples)
+            var delayIndex = 0
+            var lowState = 0f
+            var prevInput = 0f
+            var highState = 0f
+
+            val bassAlpha = (2.0 * PI * 180f / sampleRate).toFloat().coerceIn(0.001f, 0.5f)
+            val vocalAlpha = (2.0 * PI * 1200f / sampleRate).toFloat().coerceIn(0.001f, 0.5f)
+
+            while (isRunning.get()) {
+                val recorder = try {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        sampleRate,
+                        channelIn,
+                        audioFormat,
+                        minInBuffer * 2
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+
+                val track = try {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(audioFormat)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(channelOut)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(minOutBuffer * 2)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
                         .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(audioFormat)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(channelOut)
-                        .build()
-                )
-                .setBufferSizeInBytes(minOutBuffer * 2)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
+                } catch (_: Exception) {
+                    null
+                }
 
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
-                track.release()
-                recorder.release()
-                return
-            }
+                if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED ||
+                    track == null || track.state != AudioTrack.STATE_INITIALIZED
+                ) {
+                    recorder?.release()
+                    track?.release()
+                    try { Thread.sleep(400) } catch (_: Exception) {}
+                    continue
+                }
 
-            audioRecord = recorder
-            audioTrack = track
-            isRunning.set(true)
+                audioRecord = recorder
+                audioTrack = track
 
-            recorder.startRecording()
-            track.play()
+                bassFx = try {
+                    BassBoost(0, track.audioSessionId).apply { enabled = true }
+                } catch (_: Exception) {
+                    null
+                }
 
-            workerThread = Thread {
+                try {
+                    recorder.startRecording()
+                    track.play()
+                } catch (_: Exception) {
+                    releaseCurrent()
+                    try { Thread.sleep(400) } catch (_: Exception) {}
+                    continue
+                }
+
                 val buffer = ShortArray(minInBuffer)
-
-                // ~180ms echo delay buffer
-                val delaySamples = (sampleRate * 0.18f).toInt().coerceAtLeast(1)
-                val delayBuffer = FloatArray(delaySamples)
-                var delayIndex = 0
-
-                // Simple one-pole filters for Bass & Vocal presence
-                var lowState = 0f
-                var prevInput = 0f
-                var highState = 0f
-
-                val bassCutoff = 180f
-                val bassAlpha = (2.0 * PI * bassCutoff / sampleRate).toFloat().coerceIn(0.001f, 0.5f)
-
-                val vocalCutoff = 1200f
-                val vocalAlpha = (2.0 * PI * vocalCutoff / sampleRate).toFloat().coerceIn(0.001f, 0.5f)
-
                 while (isRunning.get()) {
+                    val read = try {
+                        recorder.read(buffer, 0, buffer.size)
+                    } catch (_: Exception) {
+                        -1
+                    }
+
+                    if (read <= 0) {
+                        // Mic busy/locked by another call app -> wait & retry
+                        try { Thread.sleep(300) } catch (_: Exception) {}
+                        break
+                    }
+
+                    val current = effects
+                    val gain = (current.voiceGain400 / 100f).coerceIn(0f, 4f)
+                    val bassAmt = (current.bassBoost / 100f).coerceIn(0f, 1f) * 1.8f
+                    val vocalAmt = (current.vocalBoost / 100f).coerceIn(0f, 1f) * 1.5f
+                    val echoAmt = (current.echoMix / 100f).coerceIn(0f, 1f) * 0.65f
+
                     try {
-                        val read = recorder.read(buffer, 0, buffer.size)
-                        if (read <= 0) break
+                        bassFx?.setStrength(((current.bassBoost / 100f) * 1000).toInt().coerceIn(0, 1000).toShort())
+                    } catch (_: Exception) {}
 
-                        val current = effects
-                        val gain = (current.voiceGain400 / 100f).coerceIn(0f, 4f)
-                        val bassAmt = (current.bassBoost / 100f).coerceIn(0f, 1f) * 1.8f
-                        val vocalAmt = (current.vocalBoost / 100f).coerceIn(0f, 1f) * 1.5f
-                        val echoAmt = (current.echoMix / 100f).coerceIn(0f, 1f) * 0.65f
-                        val feedback = 0.35f
+                    for (i in 0 until read) {
+                        val sample = buffer[i].toFloat()
+                        lowState += bassAlpha * (sample - lowState)
+                        val hp = sample - prevInput + (1f - vocalAlpha) * highState
+                        prevInput = sample
+                        highState = hp
 
-                        for (i in 0 until read) {
-                            val sample = buffer[i].toFloat()
+                        val eqSample = sample + (lowState * bassAmt) + (hp * vocalAmt)
+                        val delayed = delayBuffer[delayIndex]
+                        val wetSample = eqSample + (delayed * echoAmt)
+                        delayBuffer[delayIndex] = (eqSample + delayed * 0.35f).coerceIn(-32768f, 32767f)
+                        delayIndex = (delayIndex + 1) % delaySamples
 
-                            // Bass (low-pass)
-                            lowState += bassAlpha * (sample - lowState)
+                        val drive = (wetSample * gain) / 32768f
+                        val limited = (drive / (1f + kotlin.math.abs(drive))).coerceIn(-1f, 1f)
+                        buffer[i] = (limited * 32767f).toInt().toShort()
+                    }
 
-                            // Vocal clarity (high-pass tilt)
-                            val hp = sample - prevInput + (1f - vocalAlpha) * highState
-                            prevInput = sample
-                            highState = hp
-
-                            val eqSample = sample + (lowState * bassAmt) + (hp * vocalAmt)
-
-                            // Echo (circular delay)
-                            val delayed = delayBuffer[delayIndex]
-                            val wetSample = eqSample + (delayed * echoAmt)
-                            delayBuffer[delayIndex] = (eqSample + delayed * feedback)
-                                .coerceIn(-32768f, 32767f)
-                            delayIndex = (delayIndex + 1) % delaySamples
-
-                            val out = (wetSample * gain)
-                                .coerceIn(Short.MIN_VALUE.toFloat(), Short.MAX_VALUE.toFloat())
-                                .toInt()
-                                .toShort()
-                            buffer[i] = out
-                        }
-
+                    try {
                         track.write(buffer, 0, read)
                     } catch (_: Exception) {
                         break
                     }
                 }
-            }.apply {
-                isDaemon = true
-                start()
+
+                releaseCurrent()
             }
-        } catch (_: SecurityException) {
-            stop()
-        } catch (_: Exception) {
-            stop()
+        }.apply {
+            isDaemon = true
+            start()
         }
+    }
+
+    private fun releaseCurrent() {
+        try { bassFx?.release() } catch (_: Exception) {}
+        bassFx = null
+        try { audioRecord?.stop() } catch (_: Exception) {}
+        try { audioRecord?.release() } catch (_: Exception) {}
+        audioRecord = null
+        try { audioTrack?.stop() } catch (_: Exception) {}
+        try { audioTrack?.release() } catch (_: Exception) {}
+        audioTrack = null
     }
 
     fun stop() {
         isRunning.set(false)
-        try {
-            workerThread?.join(200)
-        } catch (_: Exception) {
-        }
+        try { workerThread?.join(300) } catch (_: Exception) {}
         workerThread = null
-
-        try {
-            audioRecord?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            audioRecord?.release()
-        } catch (_: Exception) {
-        }
-        audioRecord = null
-
-        try {
-            audioTrack?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            audioTrack?.release()
-        } catch (_: Exception) {
-        }
-        audioTrack = null
+        releaseCurrent()
     }
 }
