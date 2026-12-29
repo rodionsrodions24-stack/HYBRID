@@ -123,7 +123,7 @@ class HybridzAudioEngine {
                     }
 
                     val current = effects
-                    val gainDb = current.voiceGain400.coerceIn(0f, 1000f).toDouble()
+                    val gainDb = current.voiceGain400.coerceIn(0f, 2000f).toDouble()
                     val gain = 10.0.pow(gainDb / 20.0)
                     val bassAmt = (current.bassBoost / 100f).coerceIn(0f, 1f) * 1.9f
                     val vocalAmt = (current.vocalBoost / 100f).coerceIn(0f, 1f) * 1.6f
