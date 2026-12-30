@@ -1,226 +1,127 @@
 
-package com.hybridz.app.audio
+package com.hybridz.app.service
 
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.AudioTrack
-import android.media.MediaRecorder
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.pow
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import com.hybridz.app.audio.AudioEffects
+import com.hybridz.app.audio.HybridzAudioEngine
 
-data class AudioEffects(
-    val voiceGain400: Float = 100f,
-    val vocalBoost: Float = 0f,
-    val bassBoost: Float = 0f,
-    val echoMix: Float = 0f
-)
+class HybridzAudioService : Service() {
 
-class HybridzAudioEngine {
-    var effects: AudioEffects = AudioEffects()
+    private var engine: HybridzAudioEngine? = null
 
-    private val isRunning = AtomicBoolean(false)
-    private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
-    private var workerThread: Thread? = null
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
 
-    fun startMonitoring() {
-        if (isRunning.get()) return
-        isRunning.set(true)
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int
+    ): Int {
 
-        workerThread = Thread {
-            val sampleRate = 44100
-            val channelIn = AudioFormat.CHANNEL_IN_MONO
-            val channelOut = AudioFormat.CHANNEL_OUT_MONO
-            val audioFormat = AudioFormat.ENCODING_PCM_16BIT
+        when (intent?.action) {
 
-            val minInBuffer = AudioRecord.getMinBufferSize(
-                sampleRate, channelIn, audioFormat
-            )
-            val minOutBuffer = AudioTrack.getMinBufferSize(
-                sampleRate, channelOut, audioFormat
-            )
-
-            if (minInBuffer <= 0 || minOutBuffer <= 0) {
-                isRunning.set(false)
-                return@Thread
+            ACTION_STOP -> {
+                engine?.stop()
+                engine = null
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
             }
 
-            val delaySamples = (sampleRate * 0.16f).toInt()
-            val delayBuffer = FloatArray(delaySamples)
-            var delayIndex = 0
-            var lowState = 0f
-            var prevInput = 0f
-            var highState = 0f
-
-            val bassAlpha =
-                (2.0 * PI * 170f / sampleRate).toFloat()
-                    .coerceIn(0.001f, 0.5f)
-
-            val vocalAlpha =
-                (2.0 * PI * 1350f / sampleRate).toFloat()
-                    .coerceIn(0.001f, 0.5f)
-
-            while (isRunning.get()) {
-                val recorder = try {
-                    AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                        sampleRate,
-                        channelIn,
-                        audioFormat,
-                        minInBuffer * 2
-                    )
-                } catch (_: Exception) {
-                    null
-                }
-
-                val track = try {
-                    AudioTrack.Builder()
-                        .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(
-                                    AudioAttributes.USAGE_VOICE_COMMUNICATION
-                                )
-                                .setContentType(
-                                    AudioAttributes.CONTENT_TYPE_SPEECH
-                                )
-                                .build()
-                        )
-                        .setAudioFormat(
-                            AudioFormat.Builder()
-                                .setEncoding(audioFormat)
-                                .setSampleRate(sampleRate)
-                                .setChannelMask(channelOut)
-                                .build()
-                        )
-                        .setBufferSizeInBytes(minOutBuffer * 2)
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .build()
-                } catch (_: Exception) {
-                    null
-                }
-
-                if (
-                    recorder == null ||
-                    recorder.state != AudioRecord.STATE_INITIALIZED ||
-                    track == null ||
-                    track.state != AudioTrack.STATE_INITIALIZED
-                ) {
-                    recorder?.release()
-                    track?.release()
-                    try { Thread.sleep(350) } catch (_: Exception) {}
-                    continue
-                }
-
-                audioRecord = recorder
-                audioTrack = track
-
-                try {
-                    recorder.startRecording()
-                    track.play()
-                } catch (_: Exception) {
-                    releaseCurrent()
-                    try { Thread.sleep(350) } catch (_: Exception) {}
-                    continue
-                }
-
-                val buffer = ShortArray(minInBuffer)
-
-                while (isRunning.get()) {
-                    val read = try {
-                        recorder.read(buffer, 0, buffer.size)
-                    } catch (_: Exception) {
-                        -1
-                    }
-
-                    if (read <= 0) break
-
-                    val current = effects
-
-                    val gainDb =
-                        current.voiceGain400.coerceIn(0f, 1000f).toDouble()
-
-                    val gain = 10.0.pow(gainDb / 20.0)
-
-                    val bassAmt =
-                        (current.bassBoost / 100f).coerceIn(0f, 1f) * 1.9f
-
-                    val vocalAmt =
-                        (current.vocalBoost / 100f).coerceIn(0f, 1f) * 1.6f
-
-                    val echoAmt =
-                        (current.echoMix / 100f).coerceIn(0f, 1f) * 0.55f
-
-                    for (i in 0 until read) {
-                        val sample = buffer[i].toFloat()
-
-                        lowState += bassAlpha * (sample - lowState)
-
-                        val hp = sample - prevInput +
-                            (1f - vocalAlpha) * highState
-
-                        prevInput = sample
-                        highState = hp
-
-                        val eqSample =
-                            sample + (lowState * bassAmt) +
-                            (hp * vocalAmt)
-
-                        val delayed = delayBuffer[delayIndex]
-
-                        val wetSample = eqSample + (delayed * echoAmt)
-
-                        delayBuffer[delayIndex] =
-                            (eqSample + delayed * 0.30f)
-                                .coerceIn(-32768f, 32767f)
-
-                        delayIndex = (delayIndex + 1) % delaySamples
-
-                        val rawDrive =
-                            (wetSample.toDouble() * gain) / 32768.0
-
-                        val drive =
-                            if (rawDrive.isFinite()) rawDrive else 1.0
-
-                        val limited =
-                            (drive / (1.0 + abs(drive)))
-                                .coerceIn(-1.0, 1.0)
-
-                        buffer[i] =
-                            (limited * 32767.0).toInt().toShort()
-                    }
-
-                    try {
-                        track.write(buffer, 0, read)
-                    } catch (_: Exception) {
-                        break
-                    }
-                }
-
-                releaseCurrent()
+            ACTION_UPDATE_FX -> {
+                engine?.effects = AudioEffects(
+                    voiceGain400 = intent.getFloatExtra(EXTRA_GAIN, 100f),
+                    vocalBoost = intent.getFloatExtra(EXTRA_VOCAL, 0f),
+                    bassBoost = intent.getFloatExtra(EXTRA_BASS, 0f),
+                    echoMix = intent.getFloatExtra(EXTRA_ECHO, 0f)
+                )
+                return START_STICKY
             }
-        }.apply {
-            isDaemon = true
-            start()
+
+            ACTION_START, null -> {
+                if (engine == null) {
+                    engine = HybridzAudioEngine()
+                }
+
+                engine?.effects = AudioEffects(
+                    voiceGain400 = intent?.getFloatExtra(EXTRA_GAIN, 100f) ?: 100f,
+                    vocalBoost = intent?.getFloatExtra(EXTRA_VOCAL, 0f) ?: 0f,
+                    bassBoost = intent?.getFloatExtra(EXTRA_BASS, 0f) ?: 0f,
+                    echoMix = intent?.getFloatExtra(EXTRA_ECHO, 0f) ?: 0f
+                )
+
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification()
+                )
+
+                engine?.startMonitoring()
+                return START_STICKY
+            }
+
+            else -> return START_NOT_STICKY
         }
     }
 
-    private fun releaseCurrent() {
-        try { audioRecord?.stop() } catch (_: Exception) {}
-        try { audioRecord?.release() } catch (_: Exception) {}
-        audioRecord = null
-
-        try { audioTrack?.stop() } catch (_: Exception) {}
-        try { audioTrack?.release() } catch (_: Exception) {}
-        audioTrack = null
+    override fun onDestroy() {
+        engine?.stop()
+        engine = null
+        super.onDestroy()
     }
 
-    fun stop() {
-        isRunning.set(false)
-        try { workerThread?.join(300) } catch (_: Exception) {}
-        workerThread = null
-        releaseCurrent()
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun buildNotification(): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("HYBRIDZ FX Active")
+            .setContentText("Voice FX engine running")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "HYBRIDZ Audio Engine",
+                NotificationManager.IMPORTANCE_LOW
+            )
+
+            val manager =
+                getSystemService(Context.NOTIFICATION_SERVICE)
+                    as NotificationManager
+
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    companion object {
+        const val CHANNEL_ID = "hybridz_audio_channel"
+        const val NOTIFICATION_ID = 1001
+
+        const val ACTION_START =
+            "com.hybridz.app.action.START"
+
+        const val ACTION_UPDATE_FX =
+            "com.hybridz.app.action.UPDATE_FX"
+
+        const val ACTION_STOP =
+            "com.hybridz.app.action.STOP"
+
+        const val EXTRA_GAIN = "extra_gain"
+        const val EXTRA_VOCAL = "extra_vocal"
+        const val EXTRA_BASS = "extra_bass"
+        const val EXTRA_ECHO = "extra_echo"
     }
 }
