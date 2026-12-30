@@ -1,3 +1,4 @@
+
 package com.hybridz.app.service
 
 import android.app.Notification
@@ -6,7 +7,6 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -22,14 +22,21 @@ class HybridzAudioService : Service() {
         createNotificationChannel()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int
+    ): Int {
+
         when (intent?.action) {
+
             ACTION_STOP -> {
                 engine.stop()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
+
             ACTION_UPDATE_FX -> {
                 engine.effects = AudioEffects(
                     voiceGain400 = intent.getFloatExtra(EXTRA_GAIN, 100f),
@@ -39,6 +46,7 @@ class HybridzAudioService : Service() {
                 )
                 return START_STICKY
             }
+
             else -> {
                 engine.effects = AudioEffects(
                     voiceGain400 = intent?.getFloatExtra(EXTRA_GAIN, 100f) ?: 100f,
@@ -47,16 +55,10 @@ class HybridzAudioService : Service() {
                     echoMix = intent?.getFloatExtra(EXTRA_ECHO, 0f) ?: 0f
                 )
 
-                val notification = buildNotification()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification()
+                )
 
                 engine.startMonitoring()
                 return START_STICKY
@@ -87,7 +89,10 @@ class HybridzAudioService : Service() {
                 "HYBRIDZ Audio Engine",
                 NotificationManager.IMPORTANCE_LOW
             )
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+            val manager =
+                getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
             manager.createNotificationChannel(channel)
         }
     }
