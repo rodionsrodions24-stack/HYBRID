@@ -15,7 +15,7 @@ import com.hybridz.app.audio.HybridzAudioEngine
 
 class HybridzAudioService : Service() {
 
-    private val engine = HybridzAudioEngine()
+    private var engine: HybridzAudioEngine? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -31,14 +31,15 @@ class HybridzAudioService : Service() {
         when (intent?.action) {
 
             ACTION_STOP -> {
-                engine.stop()
+                engine?.stop()
+                engine = null
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
 
             ACTION_UPDATE_FX -> {
-                engine.effects = AudioEffects(
+                engine?.effects = AudioEffects(
                     voiceGain400 = intent.getFloatExtra(EXTRA_GAIN, 100f),
                     vocalBoost = intent.getFloatExtra(EXTRA_VOCAL, 0f),
                     bassBoost = intent.getFloatExtra(EXTRA_BASS, 0f),
@@ -47,8 +48,12 @@ class HybridzAudioService : Service() {
                 return START_STICKY
             }
 
-            else -> {
-                engine.effects = AudioEffects(
+            ACTION_START, null -> {
+                if (engine == null) {
+                    engine = HybridzAudioEngine()
+                }
+
+                engine?.effects = AudioEffects(
                     voiceGain400 = intent?.getFloatExtra(EXTRA_GAIN, 100f) ?: 100f,
                     vocalBoost = intent?.getFloatExtra(EXTRA_VOCAL, 0f) ?: 0f,
                     bassBoost = intent?.getFloatExtra(EXTRA_BASS, 0f) ?: 0f,
@@ -60,14 +65,17 @@ class HybridzAudioService : Service() {
                     buildNotification()
                 )
 
-                engine.startMonitoring()
+                engine?.startMonitoring()
                 return START_STICKY
             }
+
+            else -> return START_NOT_STICKY
         }
     }
 
     override fun onDestroy() {
-        engine.stop()
+        engine?.stop()
+        engine = null
         super.onDestroy()
     }
 
@@ -76,7 +84,7 @@ class HybridzAudioService : Service() {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("HYBRIDZ FX Active")
-            .setContentText("Background audio engine running")
+            .setContentText("Voice FX engine running")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
@@ -91,7 +99,8 @@ class HybridzAudioService : Service() {
             )
 
             val manager =
-                getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                getSystemService(Context.NOTIFICATION_SERVICE)
+                    as NotificationManager
 
             manager.createNotificationChannel(channel)
         }
@@ -101,9 +110,14 @@ class HybridzAudioService : Service() {
         const val CHANNEL_ID = "hybridz_audio_channel"
         const val NOTIFICATION_ID = 1001
 
-        const val ACTION_START = "com.hybridz.app.action.START"
-        const val ACTION_UPDATE_FX = "com.hybridz.app.action.UPDATE_FX"
-        const val ACTION_STOP = "com.hybridz.app.action.STOP"
+        const val ACTION_START =
+            "com.hybridz.app.action.START"
+
+        const val ACTION_UPDATE_FX =
+            "com.hybridz.app.action.UPDATE_FX"
+
+        const val ACTION_STOP =
+            "com.hybridz.app.action.STOP"
 
         const val EXTRA_GAIN = "extra_gain"
         const val EXTRA_VOCAL = "extra_vocal"
